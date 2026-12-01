@@ -77,6 +77,27 @@ def build_borough_summary(df: DataFrame) -> DataFrame:
     )
 
 
+def decimal_total_amount(df: DataFrame) -> Decimal:
+    # Source amounts are cent-denominated doubles; an exact decimal sum separates
+    # float rounding noise from real discrepancies.
+    total = df.agg(F.sum(F.col('total_amount').cast(T.DecimalType(18, 2)))).first()[0]
+    return total if total is not None else Decimal('0')
+
+
+def row_level_failures(rows, key: str) -> list[str]:
+    """Checks shared by Gold summaries: no nulls/non-finite values, valid <= total."""
+    failures = []
+    for r in rows:
+        if r['valid_distance_trips'] > r['total_trips']:
+            failures.append(f'{r[key]}: valid_distance_trips > total_trips')
+        for name, value in r.asDict().items():
+            if value is None:
+                failures.append(f'{r[key]}: {name} is null')
+            elif isinstance(value, float) and not math.isfinite(value):
+                failures.append(f'{r[key]}: {name} is non-finite ({value})')
+    return failures
+
+
 def validate_borough_summary(gold_df: DataFrame, silver_df: DataFrame) -> None:
     """Raise GoldValidationError listing every failed check."""
     failures = []
@@ -100,20 +121,9 @@ def validate_borough_summary(gold_df: DataFrame, silver_df: DataFrame) -> None:
     if gold_trips != silver_count:
         failures.append(f'Sum of total_trips {gold_trips} != Silver count {silver_count}')
 
-    for r in rows:
-        if r['valid_distance_trips'] > r['total_trips']:
-            failures.append(f"{r['pickup_borough']}: valid_distance_trips > total_trips")
-        for name, value in r.asDict().items():
-            if value is None:
-                failures.append(f"{r['pickup_borough']}: {name} is null")
-            elif isinstance(value, float) and not math.isfinite(value):
-                failures.append(f"{r['pickup_borough']}: {name} is non-finite ({value})")
+    failures.extend(row_level_failures(rows, 'pickup_borough'))
 
-    # Source amounts are cent-denominated doubles; compare against an exact
-    # decimal sum to separate float rounding noise from real discrepancies.
-    silver_revenue = silver_df.agg(
-        F.sum(F.col('total_amount').cast(T.DecimalType(18, 2)))
-    ).first()[0] or Decimal('0')
+    silver_revenue = decimal_total_amount(silver_df)
     gold_revenue = Decimal(str(sum(r['total_revenue'] for r in rows)))
     revenue_diff = abs(gold_revenue - silver_revenue)
     if revenue_diff > REVENUE_TOLERANCE:
