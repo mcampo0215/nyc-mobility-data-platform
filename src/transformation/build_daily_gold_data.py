@@ -25,6 +25,7 @@ from pathlib import Path
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
+from src.config import PIPELINE_CONFIG
 
 from src.transformation.build_gold_data import (
     ENRICHED_PATH,
@@ -34,8 +35,7 @@ from src.transformation.build_gold_data import (
     valid_distance_condition,
 )
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DAILY_GOLD_PATH = PROJECT_ROOT / 'data/gold/daily_trip_summary_2024_01'
+DAILY_GOLD_PATH = PIPELINE_CONFIG.daily_gold_path
 
 REPORT_START = date(2024, 1, 1)
 REPORT_END = date(2024, 2, 1)  # exclusive

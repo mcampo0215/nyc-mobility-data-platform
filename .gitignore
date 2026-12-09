@@ -17,6 +17,9 @@ data/processed/
 data/silver/
 data/gold/
 data/rejected/
+notebooks/.ipynb_checkpoints/
+spark-warehouse/
+metastore_db/
 # IDE files
 .vscode/
 

@@ -1,9 +1,9 @@
 from pathlib import Path
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
+from src.config import PIPELINE_CONFIG
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATA_PATH = PROJECT_ROOT / "data/raw/yellow_tripdata_2024-01.parquet"
+DATA_PATH = PIPELINE_CONFIG.raw_taxi_path
 
 spark = (
     SparkSession.builder
@@ -202,8 +202,8 @@ clean_df.filter(
     F.col('trip_duration_min').desc()
 ).show(10, truncate=False)
 
-SILVER_PATH = PROJECT_ROOT / 'data/silver/yellow_taxi_2024_01'
-REJECTED_PATH = PROJECT_ROOT / 'data/rejected/yellow_taxi_2024_01'
+SILVER_PATH = PIPELINE_CONFIG.silver_path
+REJECTED_PATH = PIPELINE_CONFIG.rejected_path
 
 clean_df.write.mode('overwrite').parquet(str(SILVER_PATH))
 

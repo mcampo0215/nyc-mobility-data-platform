@@ -20,10 +20,10 @@ from pathlib import Path
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
+from src.config import PIPELINE_CONFIG
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ENRICHED_PATH = PROJECT_ROOT / 'data/silver/yellow_taxi_enriched_2024_01'
-GOLD_PATH = PROJECT_ROOT / 'data/gold/borough_trip_summary_2024_01'
+ENRICHED_PATH = PIPELINE_CONFIG.enriched_path
+GOLD_PATH = PIPELINE_CONFIG.borough_gold_path
 
 MAX_VALID_SPEED_MPH = 100
 REVENUE_TOLERANCE = Decimal('0.01')

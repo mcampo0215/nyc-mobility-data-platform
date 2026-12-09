@@ -1,10 +1,10 @@
 from pathlib import Path
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from src.config import PIPELINE_CONFIG
 
-SILVER_PATH = PROJECT_ROOT / 'data/silver/yellow_taxi_2024_01'
-ZONE_PATH = PROJECT_ROOT / 'data/reference/taxi_zone_lookup.csv'
+SILVER_PATH = PIPELINE_CONFIG.silver_path
+ZONE_PATH = PIPELINE_CONFIG.zone_lookup_path
 
 spark = (
     SparkSession.builder
@@ -97,7 +97,7 @@ enriched_df = enriched_df.drop(
 print('FINAL ENRICHED SCHEMA:')
 enriched_df.printSchema()
 
-ENRICHED_PATH = PROJECT_ROOT / 'data/silver/yellow_taxi_enriched_2024_01'
+ENRICHED_PATH = PIPELINE_CONFIG.enriched_path
 
 enriched_df.write.mode('overwrite').parquet(str(ENRICHED_PATH))
 
