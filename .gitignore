@@ -17,6 +17,7 @@ data/processed/
 data/silver/
 data/gold/
 data/rejected/
+data/s3_publish_manifest.json
 notebooks/.ipynb_checkpoints/
 spark-warehouse/
 metastore_db/
