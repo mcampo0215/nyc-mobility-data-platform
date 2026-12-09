@@ -5,6 +5,41 @@ from src.config import PIPELINE_CONFIG
 
 DATA_PATH = PIPELINE_CONFIG.raw_taxi_path
 
+
+def clean_taxi_rows(df, speed_outlier_mph=100.0, duration_outlier_min=180.0):
+    """Derive flags and separate negative-duration records from retained records."""
+    with_duration = df.withColumn(
+        'trip_duration_min',
+        (
+            F.unix_timestamp('tpep_dropoff_datetime')
+            - F.unix_timestamp('tpep_pickup_datetime')
+        ) / 60,
+    )
+    retained = with_duration.filter(F.col('trip_duration_min') >= 0)
+    rejected = with_duration.filter(F.col('trip_duration_min') < 0)
+
+    retained = retained.withColumn(
+        'is_negative_fare',
+        F.col('fare_amount') < 0,
+    ).withColumn(
+        'is_passenger_count_missing',
+        F.col('passenger_count').isNull(),
+    ).withColumn(
+        'avg_speed_mph',
+        F.when(
+            F.col('trip_duration_min') > 0,
+            F.col('trip_distance') / (F.col('trip_duration_min') / 60),
+        ).otherwise(None),
+    )
+    retained = retained.withColumn(
+        'is_speed_outlier',
+        F.coalesce(F.col('avg_speed_mph') > speed_outlier_mph, F.lit(False)),
+    ).withColumn(
+        'is_duration_outlier',
+        F.col('trip_duration_min') > duration_outlier_min,
+    )
+    return retained, rejected
+
 spark = (
     SparkSession.builder
     .appName("NYC Mobility Data Cleaning")
@@ -17,50 +52,14 @@ df = spark.read.parquet(str(DATA_PATH))
 print("RAW RECORD COUNT:")
 print(df.count())
 
-df = df.withColumn(
-    'trip_duration_min',
-    (
-        F.unix_timestamp('tpep_dropoff_datetime') - F.unix_timestamp('tpep_pickup_datetime')
-    ) / 60
-)
-
-clean_df = df.filter(
-    F.col('trip_duration_min') >= 0
-)
-
-rejected_df = df.filter(
-    F.col('trip_duration_min') < 0
-)
+clean_df, rejected_df = clean_taxi_rows(df)
 
 negative_fares_df = clean_df.filter(
     F.col('fare_amount') < 0
 )
 
-clean_df = clean_df.withColumn(
-    'is_negative_fare',
-    F.col('fare_amount') < 0
-)
-
-clean_df = clean_df.withColumn(
-    'is_passenger_count_missing',
-    F.col('passenger_count').isNull()
-)
-
 long_distance_df = clean_df.filter(
     F.col('trip_distance') > 100
-)
-
-clean_df = clean_df.withColumn(
-    'avg_speed_mph',
-    F.when(
-        F.col('trip_duration_min') > 0,
-        F.col('trip_distance')/(F.col('trip_duration_min')/60)
-    ).otherwise(None)
-)
-
-clean_df = clean_df.withColumn(
-    'is_speed_outlier',
-    F.col('avg_speed_mph') > 100
 )
 
 long_duration_df = clean_df.filter(
@@ -176,12 +175,6 @@ long_duration_df.select(
     F.col('trip_duration_min').desc()
 ).show(10, truncate=False)
 
-
-# Flag unusually long trip durations
-clean_df = clean_df.withColumn(
-    'is_duration_outlier',
-    F.col('trip_duration_min') > 180
-)
 
 print("DURATION OUTLIER COUNT:")
 print(

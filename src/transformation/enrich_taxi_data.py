@@ -6,6 +6,41 @@ from src.config import PIPELINE_CONFIG
 SILVER_PATH = PIPELINE_CONFIG.silver_path
 ZONE_PATH = PIPELINE_CONFIG.zone_lookup_path
 
+
+def enrich_taxi_zones(taxi_df, zones_df):
+    """Left-join pickup and dropoff zones without carrying lookup key duplicates."""
+    duplicate_ids = (
+        zones_df.groupBy('LocationID')
+        .count()
+        .filter((F.col('LocationID').isNotNull()) & (F.col('count') > 1))
+        .count()
+    )
+    if duplicate_ids:
+        raise ValueError('taxi zone lookup contains duplicate LocationID values')
+
+    pickup_zones = zones_df.select(
+        F.col('LocationID').alias('pickup_location_id'),
+        F.col('Borough').alias('pickup_borough'),
+        F.col('Zone').alias('pickup_zone'),
+    )
+    enriched = taxi_df.join(
+        pickup_zones,
+        taxi_df.PULocationID == pickup_zones.pickup_location_id,
+        'left',
+    )
+
+    dropoff_zones = zones_df.select(
+        F.col('LocationID').alias('dropoff_location_id'),
+        F.col('Borough').alias('dropoff_borough'),
+        F.col('Zone').alias('dropoff_zone'),
+    )
+    enriched = enriched.join(
+        dropoff_zones,
+        enriched.DOLocationID == dropoff_zones.dropoff_location_id,
+        'left',
+    )
+    return enriched.drop('pickup_location_id', 'dropoff_location_id')
+
 spark = (
     SparkSession.builder
     .appName('NYC Taxi Zone Enrichment')
@@ -27,17 +62,7 @@ zones_df.show(10, truncate=False)
 print('TAXI ZONE SCHEMA:')
 zones_df.printSchema()
 
-pickup_zones_df = zones_df.select(
-    F.col('LocationID').alias('pickup_location_id'),
-    F.col('Borough').alias('pickup_borough'),
-    F.col('Zone').alias('pickup_zone')
-)
-
-enriched_df = taxi_df.join(
-    pickup_zones_df,
-    taxi_df.PULocationID == pickup_zones_df.pickup_location_id,
-    'left'
-)
+enriched_df = enrich_taxi_zones(taxi_df, zones_df)
 
 print('ENRICHED PICKUP RECORDS:')
 enriched_df.select(
@@ -46,18 +71,6 @@ enriched_df.select(
     'pickup_zone',
     'trip_distance'
 ).show(10, truncate=False)
-
-dropoff_zones_df = zones_df.select(
-    F.col('LocationID').alias('dropoff_location_id'),
-    F.col('Borough').alias('dropoff_borough'),
-    F.col('Zone').alias('dropoff_zone')
-)
-
-enriched_df = enriched_df.join(
-    dropoff_zones_df,
-    enriched_df.DOLocationID == dropoff_zones_df.dropoff_location_id,
-    'left'
-)
 
 print('ENRICHED PICKUP AND DROPOFF RECORDS:')
 enriched_df.select(
@@ -89,10 +102,6 @@ print(
     ).count()
 )
 
-enriched_df = enriched_df.drop(
-    'pickup_location_id',
-    'dropoff_location_id'
-)
 
 print('FINAL ENRICHED SCHEMA:')
 enriched_df.printSchema()
