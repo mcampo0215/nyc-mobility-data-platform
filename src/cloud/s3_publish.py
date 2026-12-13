@@ -1,70 +1,98 @@
-"""Publish local Parquet datasets to the project S3 bucket with AWS CLI.
+"""Publish validated local datasets to the project S3 bucket with the AWS CLI.
 
-This module performs no AWS writes until credentials and a confirmed bucket
-are available. Reruns upload current Parquet/_SUCCESS files but never delete
-stale S3 objects; stale objects are reported for manual review.
+Safety behavior:
+- Refuses to run as the AWS root user.
+- Verifies the bucket is owned by the caller's account, blocks public access
+  and has default encryption before uploading.
+- Refuses a rerun when a prefix contains objects that are not part of the
+  current local dataset (for example, stale Spark part files). Removing stale
+  objects is a deliberate manual step.
+- Re-uploading identical keys overwrites them, so interrupted runs are safe to
+  repeat.
+- After upload, every expected key is listed and its size compared with the
+  local file.
 """
 
 import argparse
 import json
 import logging
+import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src.config import PIPELINE_CONFIG
+from src.config import PIPELINE_CONFIG, PipelineConfig
 
 
 LOGGER = logging.getLogger(__name__)
 
-DATASETS = {
-    "raw": ("data/raw/yellow_tripdata_2024-01.parquet", "raw/yellow_taxi/year=2024/month=01"),
-    "reference": ("data/reference/taxi_zone_lookup.csv", "reference/taxi_zones"),
-    "silver_cleaned": ("data/silver/yellow_taxi_2024_01", "silver/yellow_taxi_cleaned/year=2024/month=01"),
-    "silver_enriched": ("data/silver/yellow_taxi_enriched_2024_01", "silver/yellow_taxi_enriched/year=2024/month=01"),
-    "rejected": ("data/rejected/yellow_taxi_2024_01", "rejected/yellow_taxi/year=2024/month=01"),
-    "gold_borough": ("data/gold/borough_trip_summary_2024_01", "gold/borough_trip_summary/year=2024/month=01"),
-    "gold_daily": ("data/gold/daily_trip_summary_2024_01", "gold/daily_trip_summary/year=2024/month=01"),
-}
+
+@dataclass(frozen=True)
+class AwsCli:
+    region: str
+    profile: str | None = None
+    executable: str = "aws"
+
+    def run(self, arguments: list[str]) -> subprocess.CompletedProcess:
+        command = [self.executable, "--region", self.region, "--no-cli-pager", "--output", "json"]
+        if self.profile:
+            command += ["--profile", self.profile]
+        return subprocess.run([*command, *arguments], check=True, text=True, capture_output=True)
+
+    def run_json(self, arguments: list[str]) -> dict:
+        stdout = self.run(arguments).stdout
+        return json.loads(stdout) if stdout.strip() else {}
 
 
-def run_aws(arguments: list[str], region: str) -> subprocess.CompletedProcess:
-    command = ["aws", "--region", region, "--no-cli-pager", *arguments]
-    return subprocess.run(command, check=True, text=True, capture_output=True)
+def datasets(config: PipelineConfig) -> dict[str, tuple[Path, str]]:
+    partition = f"year={config.year:04d}/month={config.month:02d}"
+    return {
+        "raw": (config.raw_taxi_path, f"raw/yellow_taxi/{partition}"),
+        "reference": (config.zone_lookup_path, "reference/taxi_zones"),
+        "silver_cleaned": (config.silver_path, f"silver/yellow_taxi_cleaned/{partition}"),
+        "silver_enriched": (config.enriched_path, f"silver/yellow_taxi_enriched/{partition}"),
+        "rejected": (config.rejected_path, f"rejected/yellow_taxi/{partition}"),
+        "gold_borough": (config.borough_gold_path, f"gold/borough_trip_summary/{partition}"),
+        "gold_daily": (config.daily_gold_path, f"gold/daily_trip_summary/{partition}"),
+    }
 
 
-def verify_identity(region: str) -> dict:
-    result = run_aws(["sts", "get-caller-identity", "--output", "json"], region)
-    return json.loads(result.stdout)
+def verify_identity(cli: AwsCli) -> dict:
+    identity = cli.run_json(["sts", "get-caller-identity"])
+    if identity["Arn"].endswith(":root"):
+        raise RuntimeError("Refusing to publish as the AWS root user; use the project IAM user profile")
+    return identity
 
 
-def verify_bucket(bucket: str, region: str) -> dict:
-    result = run_aws(["s3api", "head-bucket", "--bucket", bucket], region)
-    return {"bucket": bucket, "exists": result.returncode == 0}
+def verify_bucket(cli: AwsCli, bucket: str, account: str) -> None:
+    cli.run(["s3api", "head-bucket", "--bucket", bucket, "--expected-bucket-owner", account])
+
+    block = cli.run_json([
+        "s3api", "get-public-access-block", "--bucket", bucket, "--expected-bucket-owner", account,
+    ])["PublicAccessBlockConfiguration"]
+    if not all(block.values()):
+        raise RuntimeError(f"Bucket {bucket} does not block all public access: {block}")
+
+    rules = cli.run_json([
+        "s3api", "get-bucket-encryption", "--bucket", bucket, "--expected-bucket-owner", account,
+    ])["ServerSideEncryptionConfiguration"]["Rules"]
+    if not rules:
+        raise RuntimeError(f"Bucket {bucket} has no default encryption")
 
 
-def existing_keys(bucket: str, region: str, prefix: str) -> set[str]:
-    keys = set()
+def existing_objects(cli: AwsCli, bucket: str, prefix: str) -> dict[str, int]:
+    objects: dict[str, int] = {}
     continuation = None
     while True:
-        arguments = [
-            "s3api",
-            "list-objects-v2",
-            "--bucket",
-            bucket,
-            "--prefix",
-            prefix.rstrip("/") + "/",
-            "--output",
-            "json",
-        ]
+        arguments = ["s3api", "list-objects-v2", "--bucket", bucket, "--prefix", prefix.rstrip("/") + "/"]
         if continuation:
-            arguments.extend(["--continuation-token", continuation])
-        result = run_aws(arguments, region)
-        payload = json.loads(result.stdout)
-        keys.update(item["Key"] for item in payload.get("Contents", []))
+            arguments += ["--continuation-token", continuation]
+        payload = cli.run_json(arguments)
+        objects.update({item["Key"]: item["Size"] for item in payload.get("Contents", [])})
         if not payload.get("IsTruncated"):
-            return keys
+            return objects
         continuation = payload["NextContinuationToken"]
 
 
@@ -79,93 +107,120 @@ def expected_files(local_path: Path) -> list[Path]:
     )
 
 
-def upload_dataset(bucket: str, region: str, local_path: Path, prefix: str) -> dict:
+def planned_objects(local_path: Path, prefix: str) -> dict[str, Path]:
     files = expected_files(local_path)
     if not files:
         raise RuntimeError(f"No publishable files found in {local_path}")
+    base = local_path.parent if local_path.is_file() else local_path
+    return {f"{prefix.rstrip('/')}/{path.relative_to(base).as_posix()}": path for path in files}
 
-    if local_path.is_file():
-        relative_files = [local_file.name for local_file in files]
-    else:
-        relative_files = [local_file.relative_to(local_path).as_posix() for local_file in files]
-    expected_keys = {f"{prefix.rstrip('/')}/{relative}" for relative in relative_files}
-    stale_keys = existing_keys(bucket, region, prefix) - expected_keys
+
+def upload_dataset(
+    cli: AwsCli, bucket: str, account: str, local_path: Path, prefix: str, dry_run: bool = False
+) -> dict:
+    plan = planned_objects(local_path, prefix)
+    stale_keys = set(existing_objects(cli, bucket, prefix)) - set(plan)
     if stale_keys:
         raise RuntimeError(
-            f"Refusing rerun: stale S3 objects exist under s3://{bucket}/{prefix}: "
+            f"Refusing rerun: stale S3 objects exist under s3://{bucket}/{prefix}/: "
             + ", ".join(sorted(stale_keys)[:10])
         )
 
-    for local_file, relative in zip(files, relative_files):
-        result = run_aws([
-            "s3api",
-            "put-object",
-            "--bucket",
-            bucket,
-            "--key",
-            f"{prefix.rstrip('/')}/{relative}",
-            "--body",
-            str(local_file),
-            "--server-side-encryption",
-            "AES256",
-        ], region)
-        LOGGER.info("Uploaded s3://%s/%s", bucket, f"{prefix.rstrip('/')}/{relative}")
-
-    return {
+    summary = {
         "local_path": str(local_path),
-        "s3_uri": f"s3://{bucket}/{prefix}",
-        "file_count": len(files),
+        "s3_uri": f"s3://{bucket}/{prefix.rstrip('/')}/",
+        "file_count": len(plan),
+        "total_bytes": sum(path.stat().st_size for path in plan.values()),
     }
+    if dry_run:
+        return summary
+
+    for key, path in plan.items():
+        cli.run([
+            "s3api", "put-object", "--bucket", bucket, "--key", key, "--body", str(path),
+            "--server-side-encryption", "AES256", "--expected-bucket-owner", account,
+        ])
+        LOGGER.info("Uploaded s3://%s/%s", bucket, key)
+
+    uploaded = existing_objects(cli, bucket, prefix)
+    mismatched = [
+        key for key, path in plan.items() if uploaded.get(key) != path.stat().st_size
+    ]
+    if mismatched:
+        raise RuntimeError(f"Uploaded object missing or size mismatch: {', '.join(mismatched[:10])}")
+    return summary
 
 
-def build_manifest(bucket: str, region: str) -> dict:
+def publish(
+    cli: AwsCli, bucket: str, selected: list[str], config: PipelineConfig, dry_run: bool
+) -> dict:
+    identity = verify_identity(cli)
+    LOGGER.info("Publishing as %s", identity["Arn"].split(":", 5)[-1])
+    verify_bucket(cli, bucket, identity["Account"])
+
     manifest = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "region": region,
+        "region": cli.region,
         "bucket": bucket,
+        "dry_run": dry_run,
         "datasets": [],
     }
-    for name, (relative_path, prefix) in DATASETS.items():
-        local_path = PIPELINE_CONFIG.project_root / relative_path
-        entry = upload_dataset(bucket, region, local_path, prefix)
-        entry["name"] = name
-        manifest["datasets"].append(entry)
+    for name, (local_path, prefix) in datasets(config).items():
+        if name not in selected:
+            continue
+        entry = upload_dataset(cli, bucket, identity["Account"], local_path, prefix, dry_run)
+        manifest["datasets"].append({"name": name, **entry})
 
-    manifest_path = PIPELINE_CONFIG.project_root / "data/s3_publish_manifest.json"
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    LOGGER.info("Wrote manifest %s", manifest_path)
+    if not dry_run:
+        manifest = write_manifest(config.project_root / "data/s3_publish_manifest.json", manifest)
     return manifest
+
+
+def write_manifest(path: Path, manifest: dict) -> dict:
+    """Merge this run's datasets into the existing manifest for the same bucket."""
+    merged = dict(manifest)
+    if path.exists():
+        previous = json.loads(path.read_text(encoding="utf-8"))
+        if previous.get("bucket") == manifest["bucket"]:
+            current = {entry["name"] for entry in manifest["datasets"]}
+            merged["datasets"] = [
+                entry for entry in previous.get("datasets", []) if entry["name"] not in current
+            ] + manifest["datasets"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    LOGGER.info("Wrote manifest %s", path)
+    return merged
 
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    names = list(datasets(PIPELINE_CONFIG))
     parser = argparse.ArgumentParser(description="Publish validated local datasets to Amazon S3")
-    parser.add_argument("--bucket", required=True)
+    parser.add_argument("--bucket", default=os.environ.get("NYC_MOBILITY_S3_BUCKET"),
+                        help="Target bucket (or NYC_MOBILITY_S3_BUCKET)")
+    parser.add_argument("--profile", default=os.environ.get("NYC_MOBILITY_AWS_PROFILE"),
+                        help="AWS CLI profile (or NYC_MOBILITY_AWS_PROFILE)")
     parser.add_argument("--region", default=PIPELINE_CONFIG.aws_region)
-    parser.add_argument("--manifest-only", action="store_true")
+    parser.add_argument("--aws-cli", default=os.environ.get("AWS_CLI", "aws"),
+                        help="AWS CLI executable (or AWS_CLI)")
+    parser.add_argument("--dataset", action="append", choices=names,
+                        help="Dataset to publish; repeatable. Defaults to all.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Verify identity and bucket and show the plan without uploading")
     args = parser.parse_args()
+    if not args.bucket:
+        parser.error("--bucket or NYC_MOBILITY_S3_BUCKET is required")
 
+    cli = AwsCli(region=args.region, profile=args.profile, executable=args.aws_cli)
     try:
-        if args.manifest_only:
-            identity = verify_identity(args.region)
-            print(json.dumps({
-                "account": identity.get("Account"),
-                "arn": identity.get("Arn"),
-            }, indent=2))
-            return 0
-        verify_bucket(args.bucket, args.region)
-        manifest = build_manifest(args.bucket, args.region)
+        manifest = publish(cli, args.bucket, args.dataset or names, PIPELINE_CONFIG, args.dry_run)
         print(json.dumps(manifest, indent=2))
         return 0
     except subprocess.CalledProcessError as exc:
         LOGGER.error("AWS CLI failed (exit %s): %s", exc.returncode, exc.stderr.strip())
         return 1
-    except (FileNotFoundError, RuntimeError) as exc:
-        LOGGER.error("S3 publish stopped: %s", exc)
-        return 1
-    except KeyError as exc:
-        LOGGER.error("AWS identity response missing %s", exc)
+    except (FileNotFoundError, RuntimeError, KeyError) as exc:
+        LOGGER.error("S3 publish stopped: %r", exc)
         return 1
 
 

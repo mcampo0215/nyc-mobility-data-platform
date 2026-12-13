@@ -32,34 +32,89 @@ The pipeline writes local Parquet data under `data/raw/`, `data/silver/`,
 `data/rejected/`, and `data/gold/`. Generated data and virtual environments
 are ignored and should not be committed.
 
-## AWS account setup
+## AWS setup
 
-Create an AWS account only if you have completed the AWS account email,
-payment, and identity verification steps. Once signed in:
+The cloud layer runs in one AWS account and region (`us-east-2`). Never use
+the root user for project work.
 
-1. Enable MFA for the root account and do not use the root account for daily work.
-2. Create an IAM Identity Center permission set or an IAM user for local CLI use.
-3. Prefer IAM Identity Center SSO. It uses temporary credentials and is safer than an
-   access key stored on disk.
-4. Configure the AWS CLI:
+1. Secure the root user with MFA and create a monthly cost budget alert.
+2. As root, create an IAM user for the project with **no** managed or admin
+   policies. Attach the inline policy rendered from
+   [`infra/iam/project-user-policy.template.json`](infra/iam/project-user-policy.template.json),
+   which grants access only to the project bucket, the `nyc_mobility` Glue
+   database and the `nyc-mobility` Athena workgroup:
+
+   ```bash
+   BUCKET=<your-bucket> REGION=us-east-2 ACCOUNT_ID=<account-id> \
+     envsubst < infra/iam/project-user-policy.template.json > /tmp/policy.json
+   aws iam put-user-policy --user-name <project-user> \
+     --policy-name nyc-mobility-project-access --policy-document file:///tmp/policy.json
+   ```
+
+3. Configure a CLI profile for that user and confirm the identity is the IAM
+   user, not `:root`:
+
+   ```bash
+   aws configure --profile <project-profile>
+   aws sts get-caller-identity --profile <project-profile>
+   ```
+
+   The access key is a long-lived secret stored in `~/.aws/credentials`;
+   deactivate it in IAM when the project is finished.
+
+### Create the bucket
+
+Bucket names are globally unique. Create it private, encrypted and without
+versioning:
 
 ```bash
-aws configure sso
-aws sts get-caller-identity
+P="--profile <project-profile> --region us-east-2"
+aws s3api create-bucket --bucket <your-bucket> \
+  --create-bucket-configuration LocationConstraint=us-east-2 \
+  --object-ownership BucketOwnerEnforced $P
+aws s3api put-public-access-block --bucket <your-bucket> $P \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-encryption --bucket <your-bucket> $P \
+  --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"},"BucketKeyEnabled":true}]}'
 ```
 
-Use region `us-east-1` and bucket `nyc-mob` if available. Bucket names are globally
-unique, so AWS will tell you if this name is already owned by someone else.
-
-The S3 publisher creates no resources. It verifies a credential and bucket, then
-uploads project-owned Parquet and `_SUCCESS` files under layer-specific prefixes.
-Reruns stop rather than silently overwrite or delete stale objects.
+### Publish datasets to S3
 
 ```bash
-.venv/bin/python -m src.cloud.s3_publish --manifest-only --region us-east-1
-.venv/bin/python -m src.cloud.s3_publish --bucket nyc-mob --region us-east-1
+export NYC_MOBILITY_S3_BUCKET=<your-bucket>
+export NYC_MOBILITY_AWS_PROFILE=<project-profile>
+.venv/bin/python -m src.cloud.s3_publish --dry-run   # checks only, no uploads
+.venv/bin/python -m src.cloud.s3_publish             # all datasets
+.venv/bin/python -m src.cloud.s3_publish --dataset gold_daily   # one dataset
 ```
 
-S3 charges can include storage and requests; data transfer also may be billable.
-Use block public access, AES-256 or KMS encryption, least-privilege access, and
-account for object versions before cleanup.
+Set `AWS_CLI` to choose a specific `aws` executable. The publisher creates no
+AWS resources. Before uploading it:
+
+- refuses to run as the root user;
+- verifies the bucket is owned by the caller's account, blocks all public
+  access and has default encryption;
+- refuses to run if a dataset prefix contains objects that are not in the
+  current local output (for example, part files from an earlier Spark run).
+  Removing stale objects is a deliberate manual step.
+
+Re-uploading the same keys overwrites them, so interrupted runs can be
+repeated. After each dataset it lists the prefix and checks every object's
+size against the local file. Results are merged into the git-ignored
+`data/s3_publish_manifest.json`.
+
+S3 layout (Hive-style `year=`/`month=` partitions for Glue and Athena):
+
+| Dataset | S3 prefix |
+|---|---|
+| Raw TLC source | `raw/yellow_taxi/year=2024/month=01/` |
+| Taxi zone lookup | `reference/taxi_zones/` |
+| Cleaned Silver | `silver/yellow_taxi_cleaned/year=2024/month=01/` |
+| Enriched Silver | `silver/yellow_taxi_enriched/year=2024/month=01/` |
+| Rejected records | `rejected/yellow_taxi/year=2024/month=01/` |
+| Borough Gold | `gold/borough_trip_summary/year=2024/month=01/` |
+| Daily Gold | `gold/daily_trip_summary/year=2024/month=01/` |
+
+January 2024 publishes 21 objects (233.9 MB). Storage costs roughly $0.005 per
+month in `us-east-2`; request charges are negligible at this scale. To remove
+all cost, delete the bucket's objects and then the bucket.

@@ -10,8 +10,7 @@ class PipelineConfig:
     spark_master: str = "local[*]"
     speed_outlier_mph: float = 100.0
     duration_outlier_min: float = 180.0
-    aws_region: str = "us-east-1"
-    s3_bucket: str = "nyc-mob"
+    aws_region: str = "us-east-2"
 
     @property
     def month_tag(self) -> str:
