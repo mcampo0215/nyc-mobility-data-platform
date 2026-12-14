@@ -118,3 +118,54 @@ S3 layout (Hive-style `year=`/`month=` partitions for Glue and Athena):
 January 2024 publishes 21 objects (233.9 MB). Storage costs roughly $0.005 per
 month in `us-east-2`; request charges are negligible at this scale. To remove
 all cost, delete the bucket's objects and then the bucket.
+## Glue Data Catalog and Athena
+
+Tables are defined explicitly in version-controlled SQL rather than with a
+Glue crawler: the schema is reviewable, no crawler IAM role is needed, and
+nothing outside the intended prefixes (such as Athena result files) can be
+registered by accident.
+
+| Table | S3 location | Partitions |
+|---|---|---|
+| `nyc_mobility.silver_yellow_taxi_enriched` | `silver/yellow_taxi_enriched/` | `year INT`, `month INT` |
+| `nyc_mobility.gold_borough_trip_summary` | `gold/borough_trip_summary/` | `year INT`, `month INT` |
+| `nyc_mobility.gold_daily_trip_summary` | `gold/daily_trip_summary/` | `year INT`, `month INT` |
+
+Partitions are registered with explicit locations (`year=2024/month=01/`), so
+filter with integers: `WHERE year = 2024 AND month = 1`.
+
+Create the Athena workgroup once (results are encrypted, the workgroup
+settings are enforced, and each query is cancelled above 1 GiB scanned):
+
+```bash
+aws athena create-work-group --name nyc-mobility --profile <project-profile> --region us-east-2 \
+  --configuration '{"ResultConfiguration":{"OutputLocation":"s3://<your-bucket>/athena-results/","EncryptionConfiguration":{"EncryptionOption":"SSE_S3"}},"EnforceWorkGroupConfiguration":true,"BytesScannedCutoffPerQuery":1073741824}'
+```
+
+Run SQL files through the workgroup (`${BUCKET}` is substituted from
+`NYC_MOBILITY_S3_BUCKET`); `--record` saves the actual output and bytes
+scanned as Markdown:
+
+```bash
+.venv/bin/python -m src.cloud.athena_query sql/00_create_catalog.sql
+.venv/bin/python -m src.cloud.athena_query sql/0[1-7]_*.sql --record docs/athena_results
+```
+
+| SQL | Purpose |
+|---|---|
+| [`00_create_catalog.sql`](sql/00_create_catalog.sql) | Database, external tables and partitions (idempotent) |
+| [`01_validate_catalog.sql`](sql/01_validate_catalog.sql) | Reconcile Athena with local pipeline results |
+| [`02_borough_volume_and_charges.sql`](sql/02_borough_volume_and_charges.sql) | Trip and recorded-charge shares by pickup category |
+| [`03_distance_average_vs_median.sql`](sql/03_distance_average_vs_median.sql) | Mean vs median vs quality-filtered distance |
+| [`04_distance_quality_exclusions.sql`](sql/04_distance_quality_exclusions.sql) | Distance-rule exclusions by reason |
+| [`05_daily_trips_and_charges.sql`](sql/05_daily_trips_and_charges.sql) | Daily trends, 7-day average, weekday vs weekend |
+| [`06_top_zones.sql`](sql/06_top_zones.sql) | Busiest pickup/dropoff zones and zone pairs |
+| [`07_airport_trips.sql`](sql/07_airport_trips.sql) | JFK, LaGuardia and Newark trips by direction |
+
+Recorded results are in [`docs/athena_results/`](docs/athena_results/).
+Validation against the local pipeline matched exactly: 2,964,568 Silver rows
+and $79,454,508.28 recorded charges; 2,964,550 in-window trips and
+$79,454,065.50; zero trip, valid-trip and charge differences between borough
+Gold and a fresh Silver aggregation; 31 daily Gold dates. The full set of
+queries scanned about 221 MB (Athena charges $5 per TB, with a 10 MB minimum
+per query).
